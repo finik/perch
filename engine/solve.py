@@ -124,6 +124,13 @@ def main():
     taxable = np.sum(plan.b_ijn[:, 0, :n_years], axis=0) / gamma
     pretax = np.sum(plan.b_ijn[:, 1, :n_years], axis=0) / gamma
     roth = np.sum(plan.b_ijn[:, 2, :n_years], axis=0) / gamma
+    # The part of the taxable money that is profit not yet taxed: Owl's gain fraction applies to
+    # the stock share; bonds and cash sit at their cost. Unknown when no cost basis was given.
+    fraction = getattr(plan, "gain_fraction_in", None)
+    if fraction is not None and not np.isnan(fraction[:, :n_years]).any():
+        taxable_gain = np.sum(fraction[:, :n_years] * plan.alpha_ijkn[:, 0, 0, :n_years] * plan.b_ijn[:, 0, :n_years], axis=0) / gamma
+    else:
+        taxable_gain = None
     real_estate = np.asarray(plan.fixed_assets_current_asset_values_n[:n_years], dtype=float) / gamma
     debt = np.asarray(plan.fixed_assets_debt_balances_remaining_n[:n_years], dtype=float) / gamma
     spending = plan.g_n[:n_years] / gamma
@@ -166,6 +173,7 @@ def main():
             "taxable": round(float(taxable[n])),
             "pretax": round(float(pretax[n])),
             "roth": round(float(roth[n])),
+            "taxableGain": None if taxable_gain is None else round(float(taxable_gain[n])),
             "realEstate": round(float(real_estate[n])),
             "debt": round(float(debt[n])),
             "spending": round(float(spending[n])),

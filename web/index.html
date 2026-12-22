@@ -120,6 +120,7 @@
   table.detail tbody tr { border-top: 1px solid var(--line-soft); }
   .l { text-align: left !important; }
   .sub { padding-left: 14px !important; font-weight: 400; color: var(--soft); }
+  .detail th.sub2 { padding-left: 28px !important; font-size: 0.92em; }
   .top { font-weight: 500; color: var(--text); }
   .events { border-top: 1px solid var(--line); padding-top: 6px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
   .events div { display: flex; gap: 6px; align-items: baseline; }
@@ -310,6 +311,9 @@ const SLOTS = { A: { doc: null, busy: "", error: "", again: false, seconds: null
 const UI = { page: location.hash === "#risk" ? "risk" : "compare", riskSlot: "A", riskKind: "history", riskLife: "0", riskMeasure: "left", riskView: "band", riskPath: null, riskYear: null, editing: false, view: "chart", mode: "side", stack: "worth", metric: "worth", year: null, open: { "Spending": true, "Real estate": true }, diffOnly: false, modal: null, dollars: "today" };
 // Category colors stay clear of pink and blue, which mean the two scenarios.
 const STACK = [["taxable", "Taxable", "#2a9d8f"], ["pretax", "Pre-tax", "#d95926"], ["roth", "Roth", "#8f7fe0"], ["re", "Real estate", "#c98500"]];
+// The same, with taxable money split into what was put in and the profit on it not yet taxed,
+// for plans whose solve reports that split.
+const STACK_SPLIT = [["taxBasis", "Taxable · put in", "#2a9d8f"], ["taxGain", "Taxable · untaxed profit", "#7fd1c4"]].concat(STACK.slice(1));
 // What the money is spent on, bottom to top. Taxes are not spending here; they have their own view.
 const SPEND = [["base", "Base", "#2a9d8f"], ["health", "Health", "#d95926"], ["mortgage", "Mortgage", "#8f7fe0"], ["college", "College", "#c98500"], ["gifts", "Gifts", "#5b6abf"], ["other", "Other bands", "#6f7278"]];
 // Year table column groups: label and row key. Each group has the pink and the blue value.
@@ -541,7 +545,8 @@ function rowsOf(doc) {
   const t = doc && doc.result && doc.result.timeline;
   if (!t) return [];
   return t.map((r) => {
-    const row = { year: r.year, taxable: r.taxable, pretax: r.pretax, roth: r.roth, re: r.realEstate, debt: r.debt, spend: r.spending,
+    const row = { year: r.year, taxable: r.taxable, pretax: r.pretax, roth: r.roth, re: r.realEstate,
+      taxGain: r.taxableGain == null ? null : r.taxableGain, taxBasis: r.taxableGain == null ? null : r.taxable - r.taxableGain, debt: r.debt, spend: r.spending,
       tax: r.tax, fed: r.federal, gains: r.gainsTax, niit: r.niit, state: r.state, bracket: r.bracket, conv: r.rothMoved, ss: r.ss,
       insurance: r.insurance || 0, medicare: r.medicare || 0, worth: r.taxable + r.pretax + r.roth + r.realEstate - r.debt };
     const parts = { base: r.spending, health: row.insurance + row.medicare, mortgage: 0, college: 0, gifts: 0, other: 0 };
@@ -679,7 +684,9 @@ function renderTimeline() {
   const svg = (f, inner, label) => `<svg class="chart" viewBox="0 0 ${f.W} ${f.H}" role="img" aria-label="${esc(label)}">${f.grid}${inner}${f.xt}${f.cross}${f.cols}</svg>`;
 
   let charts = "";
-  const LAYERS = UI.stack === "spend" ? SPEND : STACK;
+  // Taxable money splits into what was put in and its untaxed profit when every plan shown has that.
+  const split = a.concat(b).length && a.concat(b).every((r) => r.taxGain != null);
+  const LAYERS = UI.stack === "spend" ? SPEND : split ? STACK_SPLIT : STACK;
   if (UI.view === "chart" && UI.mode === "side") {
     let ymax = 1; a.concat(b).forEach((r) => { ymax = Math.max(ymax, LAYERS.reduce((t, [k]) => t + r[k], 0)); });
     ymax = Math.ceil(ymax / niceStep(ymax)) * niceStep(ymax);
@@ -759,12 +766,13 @@ function renderAside(A, B, all, first, last) {
   const used = (k) => A.concat(B).some((r) => Math.abs(r[k]) >= 1);
   const spend = [["Base", "base"], ["Health insurance", "insurance"], ["Medicare", "medicare"], ["Health costs", "medical"], ["College", "college"], ["Gifts", "gifts"], ["Other bands", "other"]]
     .filter(([, k]) => k === "base" || used(k)).map(([label, k]) => [label, k, 1]);
-  const defs = [["Net worth", "worth", 0], ["Taxable", "taxable", 1], ["Pre-tax", "pretax", 1], ["Roth", "roth", 1], ["Real estate", "re", 1], ["Mortgages", "debt", 1],
+  const gains = A.concat(B).some((r) => r.taxGain != null) ? [["Put in", "taxBasis", 2], ["Untaxed profit", "taxGain", 2]] : [];
+  const defs = [["Net worth", "worth", 0], ["Taxable", "taxable", 1], ...gains, ["Pre-tax", "pretax", 1], ["Roth", "roth", 1], ["Real estate", "re", 1], ["Mortgages", "debt", 1],
     ["Spending, before mortgage", "living", 0], ...spend, ["Tax paid", "tax", 0], ["Top bracket", "bracket", 1], ["Roth conversion", "conv", 0], ["Social Security", "ss", 0]];
   const rows = defs.map(([label, key, sub]) => {
     const va = get(ra, key), vb = get(rb, key);
     const pct = (v) => (v == null ? "—" : v + "%"), show = key === "bracket" ? pct : money;
-    return `<tr><th class="l ${sub ? "sub" : key === "bracket" ? "sub" : "top"}">${label}</th><td class="tA">${show(va)}</td>${two() ? `<td class="tB">${show(vb)}</td>` : ""}</tr>`;
+    return `<tr><th class="l ${sub === 2 ? "sub sub2" : sub ? "sub" : key === "bracket" ? "sub" : "top"}">${label}</th><td class="tA">${show(va)}</td>${two() ? `<td class="tB">${show(vb)}</td>` : ""}</tr>`;
   }).join("");
   const events = all.filter((m) => m.year === year);
   // Room for the busiest year's milestones, so stepping through years doesn't move the page.
