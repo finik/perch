@@ -170,6 +170,9 @@ results…* in the household menu); Perch then solves the plans again.
 ```
 
 The first run creates the folder from the samples and never overwrites one that exists.
+The samples come with their plans and Risk Analysis results already computed (real and random
+market history, with foresight and re-planned every January), so there is something to look at
+right away. Changing a sample's inputs, or a new version of the engine, marks them out of date.
 `python3 perch.py init` creates it without starting the server.
 
 ## Running analyses from the command line
@@ -205,7 +208,7 @@ engine/
   owl_tools.py      runs Owl's own spending frontier and conversion sweep
   clock.py          starts Owl's plan on 1 January of the scenario's first year
   rules.json        the few rules the page uses itself, such as the Medicare age
-samples/            the sample households and scenarios
+samples/            the sample households and scenarios, with their computed results
 vendor/Owl          Owl, as a git submodule on its development branch
 ```
 

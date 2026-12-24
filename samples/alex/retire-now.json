@@ -10,6 +10,7 @@
   "ownCost": [
     800000.0
   ],
+  "feePercent": 0.0,
   "ownNote": [
     ""
   ],
