@@ -191,6 +191,7 @@ python3 perch.py run --help        # the list of analyses
 | `PERCH_DATA` | `~/.perch-scenarios` | where households and scenarios live |
 | `PERCH_HOST` | `127.0.0.1` | `0.0.0.0` to open Perch from a phone or another computer |
 | `PERCH_PORT` | `8790` | |
+| `PERCH_ALLOWED_HOSTS` | | Extra names, comma separated, this computer may be opened by when `PERCH_HOST` opens Perch to the network. |
 | `OWL_HOME` | `vendor/Owl` | another Owl checkout, with its own `.venv` |
 
 ## How it is built

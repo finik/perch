@@ -566,6 +566,8 @@ function extrasOf(doc, year) {
   const out = [], start = doc.planStart, infl = inflationOf(doc);
   (doc.properties || []).forEach((p) => { if (p.mortgage && p.years && year < start + p.years && (!p.sellYear || year < p.sellYear)) out.push({ what: "Mortgage", kind: "mortgage", amount: payment(p) / Math.pow(1 + infl, year - start) }); });
   (doc.children || []).forEach((c) => { if (year >= c.collegeStart && year < c.collegeStart + c.years) out.push({ what: "College", kind: "college", amount: c.cost * Math.pow(1 + (doc.collegeAbove || 0) / 100, year - start) }); });
+  const paid = ((doc.result && doc.result.timeline) || []).find((r) => r.year === year);
+  if (paid && paid.fee) out.push({ what: "Management fees", kind: "fee", amount: paid.fee });
   (doc.spendingBands || []).forEach((b, i) => { if (year >= b.from && year <= b.to) out.push({ what: b.name, kind: b.kind, band: i, amount: b.amount * (b.grows === "health" ? Math.pow(1 + (doc.healthAbove || 0) / 100, year - start) : 1) }); });
   return out;
 }
@@ -919,6 +921,7 @@ async function loadSummary(id) {
 }
 // The lines shown, in this order; a line appears when either plan has it, real history always.
 const ACROSS = [
+  ["replan", "history", false, "Real history, re-planned yearly: lasted"], ["replan", "random", false, "Random history, re-planned yearly: lasted"],
   ["left", "history", false, "Real history: lasted"], ["left", "random", false, "Random history: lasted"],
   ["left", "random", true, "Random history, life-table lifespans: lasted"], ["left", "garch_dcc", false, "Calm and stormy spells: lasted"],
   ["left", "garch_dcc", true, "Calm and stormy spells, life-table lifespans: lasted"],
@@ -935,7 +938,7 @@ function acrossRows(docs) {
     if (sum == null) text = `<span class="muted">…</span>`;
     else if (!r) text = `<button type="button" class="linkish muted" ${go}>not run yet</button>`;
     else {
-      const v = m === "left" ? `${r.lasted} of ${r.total} · P10 ${money(r.p10)}` : `${money(r.safe90)} a year`;
+      const v = m === "left" || m === "replan" ? `${r.lasted} of ${r.total} · P10 ${money(r.p10)}` : `${money(r.safe90)} a year`;
       text = `<button type="button" class="linkish ${r.stale ? "muted" : ""}" ${go} title="${r.stale ? "Run before the plan changed" : "Open in Risk Analysis"}">${v}${r.stale ? " · out of date" : ""}</button>`;
     }
     return `<td class="t${slot}">${text}</td>`;

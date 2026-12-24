@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,7 @@ SECTIONS = [
         {"key": "jointCost", "couple": True, "label": "Joint taxable · cost", "type": "money", "help": "What was originally paid for the joint holdings. Only the part above this is taxed as a gain when sold."},
         {"key": "ownValue", "perPerson": True, "label": "{name} own taxable · value", "type": "money", "help": "Brokerage and bank money in this person's name only."},
         {"key": "ownCost", "perPerson": True, "label": "{name} own taxable · cost", "type": "money", "help": "What was originally paid for this person's own taxable holdings."},
+        {"key": "feePercent", "label": "Investment management fee, % of taxable money a year", "type": "number", "step": "0.01", "help": "What managers charge each year, as a percent of all the taxable money, managed or not. It rises and falls with the balance. 0 for none."},
         {"key": "ownNote", "perPerson": True, "label": "{name} own taxable · what it holds", "type": "text", "help": "A note for yourself, for example which accounts. Owl does not read it."},
         {"key": "pretax", "perPerson": True, "label": "{name} pre-tax", "type": "money", "help": "401k, traditional IRA and similar. Taxed as income when taken out; required withdrawals start in your 70s."},
         {"key": "roth", "perPerson": True, "label": "{name} Roth", "type": "money", "help": "Roth IRA and Roth 401k. Never taxed again when taken out."},
@@ -110,6 +112,7 @@ SECTIONS = [
         {"key": "healthAbove", "label": "Health costs grow faster than prices by, % a year", "type": "number", "step": "0.1", "help": "The marketplace insurance price, Medicare premiums, and spending bands set to grow like health costs rise this much faster than prices each year. 0 means they grow with prices."},
     ]},
     {"name": "Plan settings", "kind": "Assumption", "note": "", "fields": [
+        {"key": "planStart", "label": "Plan starts on 1 January of", "type": "year", "help": "The first year of the plan. When you move it, also update the balances, the mortgage left and its years, to that 1 January."},
         {"key": "planTo", "perPerson": True, "label": "Plan through {name}'s age", "type": "number", "help": "The age this person's plan runs to. Owl assumes they live exactly this long. Pick an age you'd be unlucky to outlive."},
         {"key": "survivorPercent", "couple": True, "label": "After the first death, the survivor spends this % of the base", "type": "number", "help": "After the first death, the survivor spends this percent of the couple's base amount."},
         {"key": "objective", "label": "What Owl makes as large as possible", "type": "select", "options": [["maxBequest", "What is left at the end"], ["maxSpending", "Yearly spending"]], "help": "What is left at the end: spend exactly the base and bands, and leave as much as possible. Yearly spending: spend as much as possible every year and leave at least the minimum below."},
@@ -330,7 +333,10 @@ def read_doc(path: Path) -> dict:
     cached = solve_file(doc["id"])
     if cached.exists():
         try:
-            doc["result"] = json.loads(cached.read_text())
+            result = json.loads(cached.read_text())
+            # A plan from an older engine is solved again rather than shown.
+            if result.get("engine") == engine_version():
+                doc["result"] = result
         except ValueError:
             pass
     return doc
@@ -362,7 +368,11 @@ def with_household(doc: dict) -> dict:
     if "people" in doc:
         return doc
     house = read_household(doc.get("household") or "")
-    return dict(doc, people=house["people"], status=house.get("status", "married"), state=house.get("state", "CA"))
+    spec = dict(doc, people=house["people"], status=house.get("status", "married"), state=house.get("state", "CA"))
+    if num(doc.get("feePercent")) > 0:
+        # Every analysis of a solved plan pays the fees that plan settled on; solve() works them out.
+        spec["feeByYear"] = {r["year"]: r["fee"] for r in (doc.get("result") or {}).get("timeline") or [] if r.get("fee")}
+    return spec
 
 
 def value_of(field: dict, raw):
@@ -391,7 +401,7 @@ def clean(body: dict, ident: str, people: int) -> dict:
     }
     for field in FIELDS:
         key = field["key"]
-        if key in ("name", "description"):
+        if key in ("name", "description", "planStart"):
             continue
         if field.get("perPerson"):
             given = body.get(key) if isinstance(body.get(key), list) else []
@@ -542,6 +552,7 @@ withSSAges = "{ages}"
 withdrawalOrder = "{spec.get("withdrawalOrder") or "optimal"}"
 spendingSlack = {num(spec.get("spendingSlack")):.0f}
 minTaxableBalance = {each(spec.get("cushion") or [0] * count, lambda v: f"{num(v) * price / 1000:.3f}")}
+previousMAGIs = [ {", ".join(k(v) for v in spec.get("magiBefore") or [0, 0])},]
 
 [results]
 default_plots = "today"
@@ -551,9 +562,45 @@ worksheet_real_dollars = true
 
 
 def solve(doc: dict) -> dict:
+    """Owl's plan with average markets. A management fee follows the taxable balance, which depends on
+    the plan, so the plan is solved again with the fees its own balances imply until they agree."""
     if not PYTHON.exists():
         raise RuntimeError(f"Owl is not installed at {OWL}")
-    spec = with_household(doc)
+    spec = dict(with_household(doc), feeByYear={})
+    result = solve_once(spec)
+    result["engine"] = engine_version()
+    rate = num(spec.get("feePercent")) / 100
+    if rate <= 0:
+        return result
+    ages = result["ssAges"]
+    if flag(spec.get("chooseSsAges")):
+        spec = dict(spec, chooseSsAges=False, ssAge=ages)
+    paid, scale, settled = {}, 1.0, False
+    for _ in range(12):
+        wanted = {r["year"]: rate * r["taxable"] for r in result["timeline"]}
+        trial = {y: paid.get(y, 0) + scale * (v - paid.get(y, 0)) for y, v in wanted.items()} if paid or scale < 1 else wanted
+        try:
+            result = solve_once(dict(spec, feeByYear=trial))
+        except RuntimeError as exc:
+            # Fees on the richer plan's balances can be more than this plan can carry: step up slower.
+            if "No plan satisfies" not in str(exc) or scale < 0.1:
+                raise
+            scale /= 2
+            continue
+        paid = trial
+        due = sum(rate * r["taxable"] for r in result["timeline"])
+        if abs(due - sum(paid.values())) <= max(500.0, 0.01 * due):
+            settled = True
+            break
+    if not settled:
+        raise RuntimeError("The management fee did not settle: the plan is too close to running short.")
+    for r in result["timeline"]:
+        r["fee"] = round(paid.get(r["year"], 0))
+    result["ssAges"], result["engine"] = ages, engine_version()
+    return result
+
+
+def solve_once(spec: dict) -> dict:
     with tempfile.TemporaryDirectory(prefix="perch-") as folder:
         folder = Path(folder)
         write_toml(folder / "scenario.toml", spec)
@@ -660,6 +707,18 @@ def market_path(kind: str, value: int, years: int) -> list:
 
 
 _OWL_VERSION: str | None = None
+# Raise this when a change in this file changes results; changes in engine/ are noticed by themselves.
+MODEL_VERSION = 2
+_ENGINE_VERSION: str | None = None
+
+
+def engine_version() -> str:
+    """Which Perch engine and Owl worked a result out: results from another one are out of date."""
+    global _ENGINE_VERSION
+    if _ENGINE_VERSION is None:
+        parts = [f.read_bytes() for f in (SOLVE_RICH, BUILD_HFP, SOLVE_RICH.parent / "highs_setup.py", SOLVE_RICH.parent / "clock.py")]
+        _ENGINE_VERSION = hashlib.sha256(b"".join(parts) + f"{MODEL_VERSION} {owl_version()}".encode()).hexdigest()[:12]
+    return _ENGINE_VERSION
 
 
 def owl_version() -> str:
@@ -678,7 +737,7 @@ def fingerprint(doc: dict) -> str:
     or Owl itself."""
     spec = with_household(doc)
     seen = {"inputs": inputs_of(doc), "people": spec["people"], "state": spec.get("state"),
-            "ssAges": (doc.get("result") or {}).get("ssAges"), "owl": owl_version()}
+            "ssAges": (doc.get("result") or {}).get("ssAges"), "engine": engine_version()}
     return hashlib.sha256(json.dumps(seen, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -845,16 +904,23 @@ def build_case(folder: Path, spec: dict) -> None:
         raise RuntimeError((built.stderr or "workbook failed")[-2000:])
 
 
-def solve_case(folder: Path, year: int, overrides: dict) -> dict | None:
-    """Owl's plan for the case in folder, or None when no plan pays for everything."""
+def solve_case(folder: Path, year: int, overrides: dict, unsettled: list | None = None) -> dict | None:
+    """Owl's plan for the case in folder, or None when no plan pays for everything. A solve that
+    stops for another reason, such as the time limit, gets one longer try; if that does not settle
+    it either, it counts as no plan and its year is noted in `unsettled`."""
     over, out = folder / "in.json", folder / "out.json"
     out.unlink(missing_ok=True)
-    over.write_text(json.dumps(dict(overrides, maxTime=PATH_SOLVE_SECONDS)))
     env = dict(os.environ, OWL_START_YEAR=str(year), OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
-    proc = solve_path([str(PYTHON), str(SOLVE_RICH), str(folder / "scenario.toml"), str(out), str(over)], env)
-    if proc.returncode != 0 or not out.exists():
-        return None
-    return json.loads(out.read_text())
+    for seconds in (PATH_SOLVE_SECONDS, 3 * PATH_SOLVE_SECONDS):
+        over.write_text(json.dumps(dict(overrides, maxTime=seconds)))
+        proc = solve_path([str(PYTHON), str(SOLVE_RICH), str(folder / "scenario.toml"), str(out), str(over)], env)
+        if proc.returncode == 0 and out.exists():
+            return json.loads(out.read_text())
+        if "No plan satisfies" in proc.stderr + proc.stdout:
+            return None
+    if unsettled is not None and year not in unsettled:
+        unsettled.append(year)
+    return None
 
 
 def replan_market(folder: Path, spec: dict, kind: str, value: int, years: int, start: int) -> list:
@@ -879,6 +945,18 @@ def replan_path(spec0: dict, kind: str, value: int, years: int, start: int, avg:
              "pretaxNow": [num(v) for v in spec0["pretax"]], "rothNow": [num(v) for v in spec0["roth"]]}
     bands, net = list(spec0.get("spendingBands") or []), num(spec0.get("netSpending"))
     price, rows, years_done, ran_out, last = 1.0, [], [], None, None
+    # Income of the last two years, in today's dollars, for Medicare's surcharge on high incomes.
+    magi, unsettled = [0.0, 0.0], []
+    # The fee follows the taxable balance: this January's is exact, later ones follow the shape of
+    # the plan made last January.
+    rate, shape = num(spec0.get("feePercent")) / 100, {int(y): v for y, v in (spec0.get("feeByYear") or {}).items()}
+
+    def fees(year: int) -> dict:
+        if rate <= 0:
+            return {}
+        now, base = rate * sum(state["taxableNow"]), shape.get(year, 0)
+        return {year: now, **({y: now * v / base for y, v in shape.items() if y > year} if base > 1 else {})}
+
     with tempfile.TemporaryDirectory(prefix="perch-replan-") as folder:
         folder = Path(folder)
         own = replan_market(folder, restart_spec(spec0, start, state, price, bands), kind, value, years, start)
@@ -889,45 +967,49 @@ def replan_path(spec0: dict, kind: str, value: int, years: int, start: int, avg:
                 state = {k: [sum(v)] for k, v in state.items()}
             planned = gift_in(bands, year)
             ahead = [avg] * left
+            always = {"feeByYear": fees(year), "magiBefore": magi}
+            medical = {"medicalElapsed": t}
             # The plan as written, if average markets from here pay for it.
-            spec = restart_spec(spec0, year, state, price, bands)
+            spec = restart_spec(spec0, year, state, price, bands, **always)
             build_case(folder, spec)
-            plan, choice = solve_case(folder, year, {"rates": ahead}), "full"
+            plan, choice = solve_case(folder, year, {"rates": ahead, **medical}, unsettled), "full"
             if plan is None and planned > 0:
-                spec = restart_spec(spec0, year, state, price, without_gifts(bands, year, year))
+                spec = restart_spec(spec0, year, state, price, without_gifts(bands, year, year), **always)
                 build_case(folder, spec)
-                plan, choice = solve_case(folder, year, {"rates": ahead}), "noGift"
+                plan, choice = solve_case(folder, year, {"rates": ahead, **medical}, unsettled), "noGift"
             if plan is None:
                 # Spend this year what average markets can carry, with no gifts from here on.
-                spec = restart_spec(spec0, year, state, price, without_gifts(bands, year, 9999), bequestFloor=0)
+                spec = restart_spec(spec0, year, state, price, without_gifts(bands, year, 9999), **always, bequestFloor=0)
                 build_case(folder, spec)
-                most = solve_case(folder, year, {"rates": ahead, "objective": "maxSpending"})
+                most = solve_case(folder, year, {"rates": ahead, "objective": "maxSpending", **medical}, unsettled)
                 if most is None:
                     ran_out = year
                     break
-                spec = restart_spec(spec0, year, state, price, without_gifts(bands, year, 9999), bequestFloor=0,
+                spec = restart_spec(spec0, year, state, price, without_gifts(bands, year, 9999), **always, bequestFloor=0,
                                     netSpending=min(net, num(most.get("spending"))))
                 build_case(folder, spec)
-                plan, choice = solve_case(folder, year, {"rates": ahead}) or most, "cut"
+                plan, choice = solve_case(folder, year, {"rates": ahead, **medical}, unsettled) or most, "cut"
             # The year happens with the path's own market, this January's conversion as planned.
             lived = [own[t]] + [avg] * (left - 1)
             moved = (plan.get("next") or {}).get("conversions")
-            real = solve_case(folder, year, {"rates": lived, "fixedRoth": moved}) if moved else None
-            real = real or solve_case(folder, year, {"rates": lived})
+            real = solve_case(folder, year, {"rates": lived, "fixedRoth": moved, **medical}, unsettled) if moved else None
+            real = real or solve_case(folder, year, {"rates": lived, **medical}, unsettled)
             if real is None:
                 # This year's market leaves too little for the year as planned: spend what it can carry.
-                spec = restart_spec(spec0, year, state, price, without_gifts(bands, year, 9999), bequestFloor=0)
+                spec = restart_spec(spec0, year, state, price, without_gifts(bands, year, 9999), **always, bequestFloor=0)
                 build_case(folder, spec)
-                real, choice = solve_case(folder, year, {"rates": lived, "objective": "maxSpending"}), "cut"
+                real, choice = solve_case(folder, year, {"rates": lived, "objective": "maxSpending", **medical}, unsettled), "cut"
                 if real is None:
                     ran_out = year
                     break
                 if num(real.get("spending")) >= net:
                     # Dropping the gifts is enough: spend what the plan says, no more.
-                    spec = restart_spec(spec0, year, state, price, without_gifts(bands, year, 9999), bequestFloor=0, netSpending=net)
+                    spec = restart_spec(spec0, year, state, price, without_gifts(bands, year, 9999), **always, bequestFloor=0, netSpending=net)
                     build_case(folder, spec)
-                    real = solve_case(folder, year, {"rates": lived}) or real
+                    real = solve_case(folder, year, {"rates": lived, **medical}, unsettled) or real
             row = full_rows(real["timeline"])[0]
+            if rate > 0:
+                row["fee"] = round(always["feeByYear"][year])
             if choice == "cut" and row["spending"] >= net - 1:
                 # Dropping the gifts was enough: spending stayed whole this year.
                 choice = "noGift"
@@ -944,6 +1026,8 @@ def replan_path(spec0: dict, kind: str, value: int, years: int, start: int, avg:
             basis = nxt["basis"] or [b * x / max(o, 1) for b, x, o in zip(state["basisNow"], nxt["taxable"], state["taxableNow"])]
             state = {"taxableNow": nxt["taxable"], "basisNow": [min(b, x) for b, x in zip(basis, nxt["taxable"])],
                      "pretaxNow": nxt["pretax"], "rothNow": nxt["roth"]}
+            magi = [magi[1] / grown, num(real["next"].get("magi")) / grown]
+            shape = {x["year"]: rate * x["taxable"] for x in real["timeline"]} if rate > 0 else {}
             price *= grown
         if ran_out is None and last is not None and len(last["timeline"]) > 1:
             # The last January: its balances are real; its moves are not re-planned.
@@ -951,7 +1035,7 @@ def replan_path(spec0: dict, kind: str, value: int, years: int, start: int, avg:
     returns = [[start + k] + list(r) for k, r in enumerate(own)]
     timeline = [{"year": r["year"], "worth": round(r["taxable"] + r["pretax"] + r["roth"] + r["realEstate"] - r["debt"]),
                  "tax": r["tax"], "conv": r["rothMoved"]} for r in rows]
-    path = {"value": value, "label": label, "returns": returns, "rows": rows, "replan": years_done, "ranOut": ran_out}
+    path = {"value": value, "label": label, "returns": returns, "rows": rows, "replan": years_done, "ranOut": ran_out, "unsettled": unsettled}
     if ran_out is None:
         last_row = rows[-1] if rows else {"taxable": 0, "pretax": 0, "roth": 0}
         return dict(path, solved=True, bequest=round(last_row["taxable"] + last_row["pretax"] + last_row["roth"]), timeline=timeline)
@@ -1418,7 +1502,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._guard(self._delete)
 
+    def _allowed(self) -> bool:
+        """Only pages Perch itself served may talk to it. The Host check stops another site that
+        points its own name at this computer; the Origin check stops one posting here directly."""
+        host = self.headers.get("Host") or ""
+        name = (urlparse("//" + host).hostname or "").lower()
+        local = name in ("localhost", "127.0.0.1", "::1")
+        if not local and HOST not in ("127.0.0.1", "localhost", "::1"):
+            # Opened to the network on purpose: also this computer's names and plain addresses.
+            extra = {h.strip().lower() for h in os.environ.get("PERCH_ALLOWED_HOSTS", "").split(",") if h.strip()}
+            mine = socket.gethostname().lower()
+            local = name in extra | {mine, mine.split(".")[0], mine.split(".")[0] + ".local"} or bool(re.fullmatch(r"[0-9.]+|[0-9a-f:]+", name))
+        origin = self.headers.get("Origin")
+        return local and (not origin or urlparse(origin).netloc.lower() == host.lower())
+
     def _guard(self, handle) -> None:
+        if not self._allowed():
+            self._send(403, {"error": "Perch only answers its own page."})
+            return
         try:
             handle()
         except BadRequest as exc:
@@ -1705,7 +1806,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
             return
         previous = read_doc(file)
-        body = dict(self._body(), household=previous.get("household"), planStart=previous.get("planStart"))
+        body = dict(self._body(), household=previous.get("household"))
+        if not 2020 <= num(body.get("planStart")) <= 2100:
+            body["planStart"] = previous.get("planStart")
         doc = clean(body, ident, len(read_household(previous["household"])["people"]))
         if inputs_of(previous) == inputs_of(doc) and "result" in previous:
             doc["result"] = previous["result"]
@@ -1848,6 +1951,12 @@ def risk_summary(ident: str) -> list:
                     ends = sorted(p["bequest"] for p in settled)
                     row["p10"], row["median"] = quantile(ends, 0.1), quantile(ends, 0.5)
                 out.append(row)
+        file = replan_file(ident, kind)
+        if file.exists():
+            data = json.loads(file.read_text())
+            lasted = sorted(p["bequest"] for p in data["paths"] if p["solved"])
+            out.append({"measure": "replan", "kind": kind, "life": False, "stale": data.get("fingerprint") != current,
+                        "total": len(data["paths"]), "lasted": len(lasted), "p10": quantile(lasted, 0.1), "median": quantile(lasted, 0.5)})
     file = owl_tool_file(ident, "frontier")
     if file.exists():
         data = json.loads(file.read_text())
@@ -1916,7 +2025,7 @@ def cli_run(args: list) -> None:
                             wait(start_runout_all(ident, kind, life), f"runout {kind}{'-life' if life else ''}")
         for row in risk_summary(ident):
             label = f"{row['measure']} {row['kind']}{'-life' if row['life'] else ''}" + (" (out of date)" if row["stale"] else "")
-            if row["measure"] == "left":
+            if row["measure"] in ("left", "replan"):
                 print(f"  {label}: {row['lasted']} of {row['total']} lasted, P10 savings left ${row['p10'] or 0:,.0f}")
             else:
                 print(f"  {label}: ${row['safe90']:,.0f} a year works in 9 of 10")

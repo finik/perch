@@ -31,6 +31,30 @@ def top_rate(filled, rates):
 RETRIES = [{}, {"mipScaleOrder": 3}, {"mipScaleOrder": 1}, {"gap": 1e-3}]
 
 
+def keep_household_costs(plan, before):
+    """After lifespans change: what the household pays or receives past one person's death stays with
+    whoever lives longest, since Owl reads each person's sheet only for the years they live."""
+    longest = int(np.argmax(plan.horizons))
+    lists = plan.timeLists[plan.inames[longest]]
+    for i, name in enumerate(plan.inames):
+        if i == longest or name not in before:
+            continue
+        for column in ("big-ticket items", "other inc"):
+            old = before[name][column]
+            for n in range(int(plan.horizons[i]), min(plan.N_n, len(old) - 5)):
+                lists.iloc[5 + n, lists.columns.get_loc(column)] += float(old.iloc[5 + n])
+    plan.setContributions()
+
+
+def later_medical_prices(plan, years):
+    """A plan restarted `years` after the first one: Owl's premiums start from today's level, so the
+    growth above inflation that has already happened is put back."""
+    if years <= 0 or not plan.medical_excess:
+        return
+    grown, factors = (1 + plan.medical_excess) ** years, plan._medical_n
+    plan._medical_n = lambda gamma_n: factors(gamma_n) * grown
+
+
 def load(case, overrides):
     """Read the case, then apply the overrides one path of the Risk view needs: drawn lifespans,
     a market (a rate series, or one of Owl's market models with a seed), and fixed conversions."""
@@ -42,7 +66,9 @@ def load(case, overrides):
         rng = np.random.default_rng(int(overrides["lifespanSeed"]))
         ages = [int(plan.year_n[0] - plan.yobs[i]) for i in range(plan.N_i)]
         drawn = [int(sample_lifespans(plan.sexes[i], ages[i], 1, rng, table=plan.mortality_table)[0]) for i in range(plan.N_i)]
+        before = plan.timeLists
         plan = clone(plan, expectancy=drawn, verbose=False)
+        keep_household_costs(plan, before)
     if overrides.get("model"):
         model = overrides["model"]
         plan.setReproducible(True, seed=int(model["seed"]))
@@ -67,6 +93,7 @@ def load(case, overrides):
         if amount is not None:
             plan.myRothX_in[i, 0] = float(amount)
             plan.rothXfixed_in[i, 0] = True
+    later_medical_prices(plan, int(overrides.get("medicalElapsed") or 0))
     return plan
 
 
@@ -88,6 +115,8 @@ def next_state(plan):
         "pretax": [round(float(v)) for v in plan.b_ijn[:, 1, 1]],
         "roth": [round(float(v)) for v in plan.b_ijn[:, 2, 1]],
         "conversions": [round(float(v)) for v in plan.x_in[:, 0]],
+        # This year's income as Medicare counts it, in this year's dollars: it sets premiums two years on.
+        "magi": round(float(plan.MAGI_n[0])),
     }
 
 

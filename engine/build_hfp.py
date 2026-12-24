@@ -77,22 +77,29 @@ def paid_out(i, year):
     return round(future(per_person("rothSave", i) + per_person("payrollTax", i), year))
 
 
+for year, amount in (spec.get("feeByYear") or {}).items():
+    if int(year) >= START and float(amount) > 0:
+        spending[int(year)] = spending.get(int(year), 0) + future(amount, int(year))
+
+# Owl reads a person's sheet only for the years that person lives, so what the household pays and
+# receives goes on the sheet of whoever the plan runs longest for. Taxes are joint.
+LAST = max(range(len(PEOPLE)), key=lambda i: int(spec["people"][i]["born"]) + int(float(spec["planTo"][i])))
+
 wb = Workbook()
 for i, name in enumerate(PEOPLE):
     sheet = wb.active if i == 0 else wb.create_sheet(name)
     sheet.title = name
     until = (spec.get("workUntil") or [None] * len(PEOPLE))[i]
     worked = range(START, int(until) + 1) if until else range(0)
-    # Household spending and income go on the first person's sheet; taxes are joint.
-    rows = set(worked) | {START} | (set(spending) | set(income) if i == 0 else set())
-    sheet.append(["year"] + [column for column, _ in WORK] + ["big-ticket items"] + (["other inc"] if i == 0 else []))
+    rows = set(worked) | {START} | (set(spending) | set(income) if i == LAST else set())
+    sheet.append(["year"] + [column for column, _ in WORK] + ["big-ticket items"] + (["other inc"] if i == LAST else []))
     for year in sorted(rows):
         work = [round(future(per_person(key, i), year)) if year in worked else 0 for _, key in WORK]
         # The employer match lands in the pre-tax 401k without passing through pay, and Owl
         # never takes savings out of cash, so it is simply added to the deposit.
         work[1] += round(future(per_person("matchSave", i), year)) if year in worked else 0
         leaving = paid_out(i, year) if year in worked else 0
-        house = [-leaving - round(spending.get(year, 0)), round(income.get(year, 0))] if i == 0 else [-leaving]
+        house = [-leaving - round(spending.get(year, 0)), round(income.get(year, 0))] if i == LAST else [-leaving]
         sheet.append([year] + work + house)
 
 debts = wb.create_sheet("Debts")
